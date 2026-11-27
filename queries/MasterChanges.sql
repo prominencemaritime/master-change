@@ -72,7 +72,11 @@ LEFT JOIN LATERAL (
     WHERE
         o.vessel_id = cc.vessel_id
         AND o.rank_id = cc.rank_id
-        AND o.sign_on_date_as_per_office < cc.sign_on_date_as_per_office
+        AND (
+            o.sign_on_date_as_per_office < cc.sign_on_date_as_per_office
+            -- Identical sign-on (duplicate entry): the lower id counts as earlier
+            OR (o.sign_on_date_as_per_office = cc.sign_on_date_as_per_office AND o.id < cc.id)
+        )
     ORDER BY
         o.sign_off_date_as_per_office DESC NULLS FIRST,
         o.id DESC
@@ -98,11 +102,7 @@ WHERE
             o.vessel_id = cc.vessel_id
             AND o.rank_id = cc.rank_id
             AND o.crew_member_id <> cc.crew_member_id
-            AND (
-                o.sign_on_date_as_per_office < cc.sign_on_date_as_per_office
-                -- Identical sign-on (duplicate entry): the lower id counts as earlier
-                OR (o.sign_on_date_as_per_office = cc.sign_on_date_as_per_office AND o.id < cc.id)
-            )
+            AND o.sign_on_date_as_per_office <= ref.now_utc
             AND (
                 o.sign_off_date_as_per_office IS NULL
                 OR o.sign_off_date_as_per_office > ref.now_utc

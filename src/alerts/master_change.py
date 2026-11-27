@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from markupsafe import Markup
 
 from src.core.base_alert import BaseAlert
-from src.core.config import AlertConfig
+from src.core.config import AlertConfig, DataSource
 from src.db_utils import get_db_connection, validate_query_file
 
 
@@ -19,10 +19,14 @@ class MasterChangeAlert(BaseAlert):
     """
     Alert for a change of Master.
 
-    Notifies the company ICT address (resolved from the vessel email domain)
-    once a new Master has been on board for MASTER_CHANGE_DAYS and is the only
-    Master on the crew list. All selection criteria live in
-    queries/MasterChanges.sql; this class formats, routes and tracks the rows.
+    Notifies the company ICT address once a new Master has been on board for
+    MASTER_CHANGE_DAYS and is the only Master on the crew list. All selection
+    criteria live in queries/MasterChanges.sql; this class formats, routes and
+    tracks the rows.
+
+    One instance runs per database (AlertConfig.data_sources). Prominence
+    results are routed by vessel email domain; a database with fixed routing
+    (Triton) sends every result to its own recipients, name and logo.
     """
 
     ALERT_TITLE = "Master Change"
@@ -53,18 +57,26 @@ class MasterChangeAlert(BaseAlert):
     }
     DEFAULT_COMPANY_LOGO_KEY = 'prominence'
 
-    def __init__(self, config: AlertConfig):
+    def __init__(self, config: AlertConfig, source: Optional[DataSource] = None):
         """
         Initialise Master Change alert.
 
         Args:
             config: AlertConfig instance
+            source: Database to run against (default: the first in
+                config.data_sources, i.e. Prominence)
 
         Raises:
             ValueError: If the lookback window cannot contain a due change, or
-                no To recipients are configured for any company
+                no To recipients are configured
         """
         super().__init__(config)
+
+        # Database this instance runs against
+        self.source = source or config.data_sources[0]
+        self.source_name = self.source.name
+        if self.source.db_env_suffix:
+            self.health_file_name = f"health_status_{self.source.name}.txt"
 
         # Load query + windows
         self.sql_query_file = 'MasterChanges.sql'
@@ -79,24 +91,32 @@ class MasterChangeAlert(BaseAlert):
                 f"otherwise no Master change can ever qualify"
             )
 
-        domains_without_to = [
-            domain for domain, routing in config.email_routing.items()
-            if not routing.get('to')
-        ]
-        if len(domains_without_to) == len(config.email_routing):
-            raise ValueError(
-                "MasterChangeAlert: no To recipients configured. Set "
-                "PROMINENCE_EMAIL_TO_RECIPIENTS and/or SEATRADERS_EMAIL_TO_RECIPIENTS in .env"
-            )
-        for domain in domains_without_to:
-            self.logger.warning(
-                f"No To recipients configured for {domain}: "
-                f"Master changes on its vessels will be skipped"
-            )
+        if self.source.routing is not None:
+            # Fixed routing (Triton): its own To recipients are required
+            if not self.source.routing.get('to'):
+                raise ValueError(
+                    f"MasterChangeAlert ({self.source.name}): no To recipients configured. "
+                    f"Set {self.source.name.upper()}_EMAIL_TO_RECIPIENTS in .env"
+                )
+        else:
+            domains_without_to = [
+                domain for domain, routing in config.email_routing.items()
+                if not routing.get('to')
+            ]
+            if len(domains_without_to) == len(config.email_routing):
+                raise ValueError(
+                    "MasterChangeAlert: no To recipients configured. Set "
+                    "PROMINENCE_EMAIL_TO_RECIPIENTS and/or SEATRADERS_EMAIL_TO_RECIPIENTS in .env"
+                )
+            for domain in domains_without_to:
+                self.logger.warning(
+                    f"No To recipients configured for {domain}: "
+                    f"Master changes on its vessels will be skipped"
+                )
 
         # Log instantiation
         self.logger.info(
-            f"[OK] MasterChangeAlert instance created "
+            f"[OK] MasterChangeAlert instance created for {self.source.name} "
             f"(MASTER_CHANGE_DAYS={self.master_change_days}, "
             f"LOOKBACK_DAYS={self.lookback_days}, RANK_ID={self.rank_id})"
         )
@@ -122,7 +142,7 @@ class MasterChangeAlert(BaseAlert):
         query = text(query_sql)
 
         # Execute Query
-        with get_db_connection() as conn:
+        with get_db_connection(self.source.db_env_suffix) as conn:
             df = pd.read_sql_query(query, conn, params=params)
 
         self.logger.info(f"MasterChangeAlert.fetch_data() is returning a df with {len(df)} rows and {len(df.columns)} columns")
@@ -179,7 +199,9 @@ class MasterChangeAlert(BaseAlert):
         """
         Route data to appropriate recipients: one notification per Master change.
 
-        To: the ICT recipients of the company matching the vessel email domain.
+        To: the database's own recipients if its routing is fixed (Triton),
+            otherwise the ICT recipients of the company matching the vessel
+            email domain.
         CC: that company's CC recipients plus INTERNAL_RECIPIENTS.
 
         Args:
@@ -197,17 +219,26 @@ class MasterChangeAlert(BaseAlert):
             vessel = row['vessel']
             change_ref = f"'{vessel}' (crew_contract_id={row['crew_contract_id']})"
 
-            vsl_email = row['vsl_email']
-            if pd.isna(vsl_email) or not str(vsl_email).strip():
-                self.logger.warning(f"Skipping Master change on {change_ref}: vessel has no email, so the company cannot be determined")
-                continue
-            vsl_email = str(vsl_email).strip()
+            if self.source.routing is not None:
+                # Fixed routing (Triton): every change goes to this database's company
+                routing = self.source.routing
+                company_name = self.source.company_name
+                logo_key = self.source.logo_key
+            else:
+                vsl_email = row['vsl_email']
+                if pd.isna(vsl_email) or not str(vsl_email).strip():
+                    self.logger.warning(f"Skipping Master change on {change_ref}: vessel has no email, so the company cannot be determined")
+                    continue
+                vsl_email = str(vsl_email).strip()
 
-            domain = self._match_domain(vsl_email)
-            routing = self.config.email_routing.get(domain, {}) if domain else {}
+                domain = self._match_domain(vsl_email)
+                routing = self.config.email_routing.get(domain, {}) if domain else {}
+                company_name = self._get_company_name(domain)
+                logo_key = self._get_company_logo_key(domain)
+
             recipients = list(routing.get('to', []))
             if not recipients:
-                self.logger.warning(f"Skipping Master change on {change_ref}: no To recipients configured for vessel email {vsl_email}")
+                self.logger.warning(f"Skipping Master change on {change_ref}: no To recipients configured for vessel email {row['vsl_email']}")
                 continue
 
             cc_recipients = self._get_cc_recipients(routing, recipients)
@@ -220,10 +251,10 @@ class MasterChangeAlert(BaseAlert):
                     'vessel_id': row['vessel_id'],
                     'vessel_name': vessel,
                     'alert_title': self.ALERT_TITLE,
-                    'company_name': self._get_company_name(domain),
+                    'company_name': company_name,
                     'display_columns': self.DISPLAY_COLUMNS,
                     'intro_paragraphs': self._build_intro_paragraphs(row),
-                    'logo_keys': [self._get_company_logo_key(domain)],
+                    'logo_keys': [logo_key],
                 }
             }
             jobs.append(job)
@@ -277,7 +308,7 @@ class MasterChangeAlert(BaseAlert):
 
     def _crew_list_url(self, vessel_id: int) -> str:
         """Return crew list URL link (on date at which link is clicked) associated to a given vessel."""
-        base_url = "https://prominence.orca.tools/crew-list"
+        base_url = f"{self.source.base_url.rstrip('/')}/crew-list"
         params = {
             "filters[0][name]": "onboard_vessel_id",
             "filters[0][operation]": "=",
@@ -330,7 +361,9 @@ class MasterChangeAlert(BaseAlert):
         Generate unique tracking key for a data row.
 
         Based on contract and crew member IDs only, so renaming a vessel does
-        not cause a resend.
+        not cause a resend. Each database numbers its contracts independently,
+        so keys from databases other than the default one carry the database
+        name; the default database (Prominence) keeps the original keys.
 
         Args:
             row: Single row from DataFrame
@@ -341,7 +374,8 @@ class MasterChangeAlert(BaseAlert):
         try:
             crew_contract_id = int(row['crew_contract_id'])
             crew_member_id = int(row['crew_member_id'])
-            return f"master_change__crew_contract_id_{crew_contract_id}__crew_member_id_{crew_member_id}"
+            prefix = f"master_change__{self.source.name}" if self.source.db_env_suffix else "master_change"
+            return f"{prefix}__crew_contract_id_{crew_contract_id}__crew_member_id_{crew_member_id}"
 
         except KeyError as e:
             self.logger.error(f"Missing column in row for tracking key: {e}")

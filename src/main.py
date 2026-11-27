@@ -20,6 +20,7 @@ from pathlib import Path
 from src.core.config import AlertConfig
 from src.core.scheduler import AlertScheduler
 from src.core.tracking import EventTracker
+from src.core.log_context import SourceFilter
 
 # Import notification handlers
 from src.notifications.email_sender import EmailSender
@@ -45,6 +46,9 @@ def setup_logging(config: AlertConfig) -> logging.Logger:
     """
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
+
+    # Tags every line of an alert run with its database, e.g. [triton]
+    source_filter = SourceFilter()
     
     # File handler with rotation
     file_handler = RotatingFileHandler(
@@ -53,17 +57,19 @@ def setup_logging(config: AlertConfig) -> logging.Logger:
         backupCount=config.log_backup_count
     )
     file_formatter = logging.Formatter(
-        '%(asctime)s [%(levelname)s] %(name)s: %(message)s'
+        '%(asctime)s [%(levelname)s] %(source_tag)s%(name)s: %(message)s'
     )
     file_handler.setFormatter(file_formatter)
+    file_handler.addFilter(source_filter)
     logger.addHandler(file_handler)
     
     # Console handler for real-time monitoring
     console_handler = logging.StreamHandler(sys.stdout)
     console_formatter = logging.Formatter(
-        '%(asctime)s [%(levelname)s] %(message)s'
+        '%(asctime)s [%(levelname)s] %(source_tag)s%(message)s'
     )
     console_handler.setFormatter(console_formatter)
+    console_handler.addFilter(source_filter)
     logger.addHandler(console_handler)
     
     return logger
@@ -131,10 +137,11 @@ def register_alerts(scheduler: AlertScheduler, config: AlertConfig) -> None:
     """
     logger = logging.getLogger(__name__)
     
-    # Register Flag Dispensations Alert
-    master_change_alert = MasterChangeAlert(config)
-    scheduler.register_alert(master_change_alert.run)
-    logger.info("[OK] Registered MasterChangeAlert")
+    # Register Master Change Alert: one instance per database, run in order
+    for source in config.data_sources:
+        master_change_alert = MasterChangeAlert(config, source)
+        scheduler.register_alert(master_change_alert.run)
+        logger.info(f"[OK] Registered MasterChangeAlert for {source.name}")
     
     # Future alerts can be registered here:
     # hot_works_alert = HotWorksAlert(config)

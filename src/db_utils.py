@@ -23,6 +23,24 @@ DB_PASS = config('DB_PASS')
 USE_SSH_TUNNEL = config('USE_SSH_TUNNEL', default=False, cast=bool)
 
 
+def _db_settings(db_env_suffix: str = '') -> dict:
+    """
+    Connection settings of the database named by an .env suffix.
+
+    '' gives the default database (DB_HOST, DB_PORT, ...); '_TRITON' gives
+    DB_HOST_TRITON, DB_PORT_TRITON, ... The SSH tunnel settings are shared.
+    """
+    if not db_env_suffix:
+        return {'host': DB_HOST, 'port': DB_PORT, 'name': DB_NAME, 'user': DB_USER, 'password': DB_PASS}
+    return {
+        'host': config(f'DB_HOST{db_env_suffix}'),
+        'port': config(f'DB_PORT{db_env_suffix}', cast=int),
+        'name': config(f'DB_NAME{db_env_suffix}'),
+        'user': config(f'DB_USER{db_env_suffix}'),
+        'password': config(f'DB_PASS{db_env_suffix}'),
+    }
+
+
 def validate_query_file(query_path: Path) -> str:
     """
     Safely load and validate SQL query from file.
@@ -159,13 +177,19 @@ def query_to_df(query: str, display_all: bool=True, local: bool=False) -> pd.Dat
         return pd.read_sql(query, engine)
 
 @contextmanager
-def get_db_connection():
+def get_db_connection(db_env_suffix: str = ''):
     """
     Context manager for database connection with optional SSH tunnel.
 
     Provides a safely managed database connection that automatically handles
     resource cleanup. Supports both direct PostgreSQL connections and connections
     through an SSH tunnel based on environment configuration.
+
+    Parameters
+    ----------
+    db_env_suffix : str, optional
+        Selects the database: '' (default) uses DB_HOST, DB_PORT, ...;
+        '_TRITON' uses DB_HOST_TRITON, DB_PORT_TRITON, ...
 
     Yields
     ------
@@ -202,6 +226,7 @@ def get_db_connection():
     - This is the preferred method for executing multiple queries or transactions
       that need to share a connection
     """
+    db = _db_settings(db_env_suffix)
     if USE_SSH_TUNNEL and SSH_HOST:
         if not os.path.exists(SSH_KEY_PATH):
             raise FileNotFoundError(f"SSH key not found: {SSH_KEY_PATH}")
@@ -209,11 +234,11 @@ def get_db_connection():
                 (SSH_HOST, SSH_PORT),
                 ssh_username=SSH_USER,
                 ssh_private_key=SSH_KEY_PATH,
-                remote_bind_address=(DB_HOST, DB_PORT)
+                remote_bind_address=(db['host'], db['port'])
         ) as tunnel:
             connection_string = (
-                    f"postgresql://{DB_USER}:{DB_PASS}@"
-                    f"localhost:{tunnel.local_bind_port}/{DB_NAME}"
+                    f"postgresql://{db['user']}:{db['password']}@"
+                    f"localhost:{tunnel.local_bind_port}/{db['name']}"
             )
             engine = create_engine(connection_string)
             conn = engine.connect()
@@ -223,8 +248,8 @@ def get_db_connection():
                 conn.close()
     else:
         connection_string = (
-                f"postgresql://{DB_USER}:{DB_PASS}@"
-                f"{DB_HOST}:{DB_PORT}/{DB_NAME}"
+                f"postgresql://{db['user']}:{db['password']}@"
+                f"{db['host']}:{db['port']}/{db['name']}"
         )
         engine = create_engine(connection_string)
         conn = engine.connect()

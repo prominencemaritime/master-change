@@ -16,6 +16,28 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class DataSource:
+    """
+    A database the alerts run against, and how its results are routed.
+
+    Attributes:
+        name: Short name used in log tags, tracking keys and health status files
+        db_env_suffix: Suffix of the DB_* settings in .env ('' -> DB_HOST, '_TRITON' -> DB_HOST_TRITON)
+        base_url: ORCA address for links to this database's records
+        routing: {'to': [...], 'cc': [...]} for every result, or None to route by
+            vessel email domain (AlertConfig.email_routing)
+        company_name: Company named in the email when routing is fixed
+        logo_key: AlertConfig.company_logos key of the logo shown when routing is fixed
+    """
+    name: str
+    db_env_suffix: str = ''
+    base_url: str = ''
+    routing: Optional[Dict[str, List[str]]] = None
+    company_name: str = ''
+    logo_key: str = ''
+
+
+@dataclass
 class AlertConfig:
     """
     Configuration container for alert system.
@@ -78,6 +100,9 @@ class AlertConfig:
     enable_links: bool
     url_path: str
 
+    # Databases the alerts run against, in order (see DataSource)
+    data_sources: List[DataSource]
+
     # Runtime objects (injected after initialization)
     tracker: Optional['EventTracker'] = None
     email_sender: Optional['EmailSender'] = None
@@ -119,7 +144,12 @@ class AlertConfig:
         company_logos = {
             'prominence': media_dir / config('PROMINENCE_LOGO', default='trans_logo_prominence_procreate_small.png'),
             'seatraders': media_dir / config('SEATRADERS_LOGO', default='trans_logo_seatraders_procreate_small.png'),
+            'triton': media_dir / config('TRITON_LOGO', default='trans_logo_triton.png'),
         }
+
+        # Databases to run against
+        base_url = config('BASE_URL', default='https://prominence.orca.tools/')
+        data_sources = cls._load_data_sources(base_url)
 
         return cls(
             project_root=project_root,
@@ -161,7 +191,8 @@ class AlertConfig:
             log_backup_count=int(config('LOG_BACKUP_COUNT', default=5)),
 
             # URLs
-            base_url=config('BASE_URL', default='https://prominence.orca.tools/'),
+            base_url=base_url,
+            data_sources=data_sources,
 
             # Documents links config
             enable_links=config('ENABLE_LINKS', default='False', cast=bool),
@@ -206,6 +237,32 @@ class AlertConfig:
                 'cc': AlertConfig._parse_email_list('SEATRADERS_EMAIL_CC_RECIPIENTS')
             }
         }
+
+    @staticmethod
+    def _load_data_sources(base_url: str) -> List[DataSource]:
+        """
+        Databases to run the alerts against, in order.
+
+        Prominence (DB_* settings) always runs and routes by vessel email domain.
+        Triton (DB_*_TRITON settings) runs when DB_HOST_TRITON is set, and sends
+        every result to the Triton recipients.
+        """
+        sources = [DataSource(name='prominence', db_env_suffix='', base_url=base_url)]
+
+        if config('DB_HOST_TRITON', default='').strip():
+            sources.append(DataSource(
+                name='triton',
+                db_env_suffix='_TRITON',
+                base_url=config('BASE_URL_TRITON', default='https://triton.orca.tools'),
+                routing={
+                    'to': AlertConfig._parse_email_list('TRITON_EMAIL_TO_RECIPIENTS'),
+                    'cc': AlertConfig._parse_email_list('TRITON_EMAIL_CC_RECIPIENTS'),
+                },
+                company_name='Triton Tankers',
+                logo_key='triton',
+            ))
+
+        return sources
 
     @staticmethod
     def _parse_schedule_times() -> Optional[List[str]]:

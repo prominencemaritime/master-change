@@ -132,7 +132,8 @@ def test_fetch_data_binds_parameters(alert, mc_config, monkeypatch):
     captured = {}
 
     @contextmanager
-    def fake_connection():
+    def fake_connection(db_env_suffix=''):
+        captured['db_env_suffix'] = db_env_suffix
         yield 'conn'
 
     def fake_read_sql_query(query, conn, params=None):
@@ -145,6 +146,7 @@ def test_fetch_data_binds_parameters(alert, mc_config, monkeypatch):
     df = alert.fetch_data()
 
     assert captured['params'] == {'rank_id': 1, 'lookback_days': 40, 'master_change_days': 14}
+    assert captured['db_env_suffix'] == ''
     assert len(df) == 1
 
 
@@ -283,13 +285,13 @@ def test_intro_paragraphs_with_outgoing_master(alert, mc_config):
     mc_config.timezone = 'UTC'
     job = alert.route_notifications(alert.filter_data(make_df(raw_row())))[0]
     paragraphs = job['metadata']['intro_paragraphs']
-    assert paragraphs[:2] == [
-        "Dear ICT,",
+    assert paragraphs[0] == "Dear ICT,"
+    assert paragraphs[1].startswith(
         "14 days have elapsed since Captain John Smith assumed command of PROM STAR (on 2026-01-10). "
-        "There is currently no other Master in the crew list. ",
-        ]
-    assert paragraphs[2].startswith('Navigate to the <a href="')
-    assert paragraphs[3:] == [
+        "There is currently no other Master in the crew list. Navigate to the <a href=\""
+    )
+    assert paragraphs[1].endswith('>current crew list</a> page.')
+    assert paragraphs[2:] == [
         "The previous Master, Captain Peter Jones, signed off on 2026-01-12.",
         "Please carry out any pending actions associated with a change of Master (such as password changes, etc.).",
     ]
@@ -429,7 +431,7 @@ def test_html_intro_contains_crew_list_link(alert, mc_config):
     job = alert.route_notifications(alert.filter_data(make_df(raw_row())))[0]
     html = HTMLFormatter().format(job['data'], datetime.now(tz=ZoneInfo('UTC')), mc_config, job['metadata'])
 
-    links = re.findall(r'<a href="([^"]+)"[^>]*>crew list</a>', html)
+    links = re.findall(r'<a href="([^"]+)"[^>]*>current crew list</a>', html)
     assert len(links) == 1
     assert unescape(links[0]) == alert._crew_list_url(11)
     assert '&lt;a' not in html
@@ -443,7 +445,7 @@ def test_text_intro_shows_crew_list_url(alert, mc_config):
     job = alert.route_notifications(alert.filter_data(make_df(raw_row())))[0]
     text = TextFormatter().format(job['data'], datetime.now(tz=ZoneInfo('UTC')), mc_config, job['metadata'])
 
-    assert f"Navigate to the crew list ({alert._crew_list_url(11)}) page." in text
+    assert f"Navigate to the current crew list ({alert._crew_list_url(11)}) page." in text
     assert '<a ' not in text
 
 
@@ -498,7 +500,8 @@ def test_html_without_logo_keys_shows_all_logos(mc_config, logo_files):
 
 @pytest.mark.parametrize('logo_keys, expected_cids', [
     (['seatraders'], ['<seatraders_logo>']),
-    (None, ['<prominence_logo>', '<seatraders_logo>']),
+    (['triton'], ['<triton_logo>']),
+    (None, ['<prominence_logo>', '<seatraders_logo>', '<triton_logo>']),
 ])
 def test_email_sender_embeds_selected_logos(logo_files, monkeypatch, logo_keys, expected_cids):
     from unittest.mock import MagicMock

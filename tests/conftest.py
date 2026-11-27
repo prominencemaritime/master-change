@@ -32,6 +32,9 @@ def mock_config(temp_dir, monkeypatch):
     monkeypatch.setenv('DB_USER', 'test_user')
     monkeypatch.setenv('DB_PASS', 'test_pass')
     monkeypatch.setenv('USE_SSH_TUNNEL', 'False')
+
+    # Triton disabled unless a test enables it (otherwise decouple would read it from your .env)
+    monkeypatch.setenv('DB_HOST_TRITON', '')
     
     monkeypatch.setenv('SMTP_HOST', 'smtp.test.com')
     monkeypatch.setenv('SMTP_PORT', '465')

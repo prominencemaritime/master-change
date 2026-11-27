@@ -6,12 +6,14 @@ All alert implementations must inherit from BaseAlert and implement
 the abstract methods for data fetching, filtering, and routing.
 """
 from abc import ABC, abstractmethod
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import pandas as pd
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import logging
+
+from src.core.log_context import current_source
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,13 @@ class BaseAlert(ABC):
     Each alert type (vessel documents, hot works, etc.) should inherit
     from this class and implement the required abstract methods.
     """
+    # Data source (database) this instance runs against, shown as a tag on
+    # every log line of its runs; None means no tag
+    source_name: Optional[str] = None
+
+    # Health status file in /app/logs; instances running against other
+    # databases use one file each, so one cannot overwrite another's status
+    health_file_name: str = 'health_status.txt'
 
     def __init__(self, config: 'AlertConfig'):
         """
@@ -146,6 +155,8 @@ class BaseAlert(ABC):
         Returns:
             True if notifications were sent successfully, False otherwise
         """
+        # Tag every log line of this run (all modules) with the data source
+        source_token = current_source.set(self.source_name or '')
         run_time = datetime.now(tz=ZoneInfo(self.config.timezone))
         self.logger.info("=" * 60)
         self.logger.info(f"▶ {self.__class__.__name__} RUN STARTED")
@@ -209,6 +220,7 @@ class BaseAlert(ABC):
         finally:
             self.logger.info(f"◼ {self.__class__.__name__} RUN COMPLETE")
             self.logger.info("=" * 60)
+            current_source.reset(source_token)
 
 
     def _send_notifications(self, jobs: List[Dict], run_time: datetime) -> bool:
@@ -322,7 +334,7 @@ class BaseAlert(ABC):
             Line 4: ERROR_MSG: message (only if status is ERROR)
         """
         try:
-            health_file = Path("/app/logs/health_status.txt")
+            health_file = Path("/app/logs") / self.health_file_name
             health_file.parent.mkdir(parents=True, exist_ok=True)
 
             # Use temporary file for atomic write

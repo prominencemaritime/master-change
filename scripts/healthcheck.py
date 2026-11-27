@@ -3,8 +3,10 @@
 Healthcheck script for Docker containers with flexible scheduling.
 Supports both SCHEDULE_FREQUENCY_HOURS and SCHEDULE_TIMES modes.
 
-This script checks if /app/logs/health_status.txt exists, contains "OK",
-and has been updated recently enough based on the schedule configuration.
+This script checks every /app/logs/health_status*.txt (one per alert instance,
+e.g. health_status.txt for Prominence and health_status_triton.txt for Triton).
+The container is healthy only if each file contains "OK" and has been updated
+recently enough based on the schedule configuration.
 
 Environment Variables:
     SCHEDULE_FREQUENCY_HOURS: Run every N hours (e.g., "2" for every 2 hours)
@@ -23,34 +25,27 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
+# Directory with the health status files written by BaseAlert
+HEALTH_DIR = Path("/app/logs")
+
+
 def main():
     """
     Main healthcheck logic.
 
-    Validates the health_status.txt file by checking:
-    1. File exists
-    2. File contains valid structured data
-    3. Status is OK or ERROR is recent
-    4. Timestamp is recent enough based on schedule
+    Checks every health_status*.txt in HEALTH_DIR (one per alert instance).
+    The container is healthy only if each file:
+    1. Exists and contains valid structured data
+    2. Has status OK
+    3. Has a timestamp recent enough for the schedule
 
     Exit codes:
         0: Healthy
         1: Unhealthy
     """
-    health_file = Path("/app/logs/health_status.txt")
-
-    # Validate file structure first
-    try:
-        validate_health_file_structure(health_file)
-    except Exception as e:
-        print(f"Health file validation failed: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    # Read and parse health status
-    try:
-        health_data = parse_health_file(health_file)
-    except Exception as e:
-        print(f"Cannot parse health status: {e}", file=sys.stderr)
+    health_files = sorted(HEALTH_DIR.glob("health_status*.txt"))
+    if not health_files:
+        print(f"Health file not found: {HEALTH_DIR}/health_status*.txt", file=sys.stderr)
         sys.exit(1)
 
     # Get the timezone to use for time calculations
@@ -59,55 +54,54 @@ def main():
     # Calculate maximum age based on schedule mode
     max_age_minutes = calculate_max_age()
 
-    # Calculate file age using the parsed timestamp (timezone-aware)
-    try:
-        now = datetime.now(tz=ZoneInfo(tz_name))
-        file_age_seconds = (now - health_data['timestamp']).total_seconds()
-        file_age_minutes = file_age_seconds / 60
-    except Exception as e:
-        print(f"Cannot calculate file age: {e}", file=sys.stderr)
-        sys.exit(1)
+    problems, summaries = [], []
+    for health_file in health_files:
+        healthy, message = check_health_file(health_file, tz_name, max_age_minutes)
+        (summaries if healthy else problems).append(f"{health_file.name}: {message}")
 
-    # Check status and age
-    if health_data['status'] == "ERROR":
-        # For ERROR status, check if it's a recent error
-        if file_age_minutes > max_age_minutes:
-            print(
-                f"Health status is ERROR and stale: {file_age_minutes:.1f} minutes old "
-                f"(max: {max_age_minutes:.1f} minutes). "
-                f"Error: {health_data.get('error_msg', 'No error message')}",
-                file=sys.stderr
-            )
-            sys.exit(1)
-        else:
-            # Recent error - still fail but with different message
-            print(
-                f"Health status is ERROR (recent): {health_data.get('error_msg', 'No error message')}",
-                file=sys.stderr
-            )
-            sys.exit(1)
-
-    elif health_data['status'] == "OK":
-        # Check if OK status is recent enough
-        if file_age_minutes > max_age_minutes:
-            print(
-                f"Health status file is too old: {file_age_minutes:.1f} minutes "
-                f"(max: {max_age_minutes:.1f} minutes)",
-                file=sys.stderr
-            )
-            sys.exit(1)
-
-    else:
-        print(f"Unknown health status: {health_data['status']}", file=sys.stderr)
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
         sys.exit(1)
 
     # All checks passed
-    print(
-        f"Healthy (status: {health_data['status']}, "
-        f"alert: {health_data.get('alert_type', 'unknown')}, "
-        f"age: {file_age_minutes:.1f}/{max_age_minutes:.1f} minutes)"
-    )
+    print("Healthy (" + "; ".join(summaries) + ")")
     sys.exit(0)
+
+
+def check_health_file(health_file: Path, tz_name: str, max_age_minutes: float) -> tuple:
+    """
+    Check one health status file.
+
+    Returns:
+        (True, summary) if healthy, (False, reason) otherwise
+    """
+    # Validate structure, then parse
+    try:
+        validate_health_file_structure(health_file)
+        health_data = parse_health_file(health_file)
+    except Exception as e:
+        return False, f"invalid health file: {e}"
+
+    # Calculate file age using the parsed timestamp (timezone-aware)
+    try:
+        now = datetime.now(tz=ZoneInfo(tz_name))
+        file_age_minutes = (now - health_data['timestamp']).total_seconds() / 60
+    except Exception as e:
+        return False, f"cannot calculate file age: {e}"
+
+    if health_data['status'] == "ERROR":
+        state = "recent" if file_age_minutes <= max_age_minutes else f"stale, {file_age_minutes:.1f} minutes old"
+        return False, f"status is ERROR ({state}): {health_data.get('error_msg', 'No error message')}"
+
+    if file_age_minutes > max_age_minutes:
+        return False, f"too old: {file_age_minutes:.1f} minutes (max: {max_age_minutes:.1f} minutes)"
+
+    return True, (
+        f"status: {health_data['status']}, "
+        f"alert: {health_data.get('alert_type', 'unknown')}, "
+        f"age: {file_age_minutes:.1f}/{max_age_minutes:.1f} minutes"
+    )
 
 
 def parse_health_file(health_file: Path) -> dict:
